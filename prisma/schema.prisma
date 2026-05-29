@@ -1,0 +1,416 @@
+// Padea Operations — catering order-to-delivery data model.
+// Designed from the (deliberately messy) resource files. Key decisions are
+// documented inline; see README.md for the full rationale.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../server/generated/prisma"
+  runtime  = "nodejs"
+}
+
+datasource db {
+  provider = "postgresql"
+  // Prisma 7: the connection URL lives in prisma.config.ts (for the CLI) and is
+  // supplied to PrismaClient at runtime via the pg driver adapter.
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum DayOfWeek {
+  MONDAY
+  TUESDAY
+  WEDNESDAY
+  THURSDAY
+  FRIDAY
+  SATURDAY
+  SUNDAY
+}
+
+// Caterers price delivery in incompatible ways; we normalise on this model.
+enum DeliveryModel {
+  NONE // delivery included / free
+  PER_SCHOOL_PER_TRIP // charged once per school per delivery
+  FLAT_PER_TRIP // single charge per delivery run regardless of schools
+}
+
+enum ContactRole {
+  ORDER_CONTACT
+  CHEF
+}
+
+enum OrderStatus {
+  DRAFT // generated, not reviewed
+  PROPOSED // meal selection done, awaiting coordinator approval
+  SENT // emailed to caterer
+  CONFIRMED // caterer confirmed
+  DELIVERED // delivered on the day
+  CANCELLED // session excluded / cancelled
+}
+
+enum FeedbackSource {
+  MANAGER
+  STUDENT
+  COORDINATOR
+}
+
+enum PermissionType {
+  PAGE // controls access to a UI page
+  API // controls access to a server API action
+}
+
+// ---------------------------------------------------------------------------
+// Schools, sessions, managers
+// ---------------------------------------------------------------------------
+
+model School {
+  id        Int      @id @default(autoincrement())
+  name      String   @unique
+  shortCode String   @unique
+  region    String
+  building  String? // from sessions.xlsx
+  // NOTE: the brief says caterers need building AND room, but the data has no
+  // room. Surfaced as a nullable gap rather than invented.
+  room      String?
+
+  sessions       Session[]
+  catererSchools CatererSchool[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// The recurring weekly session is the scheduling unit. We key on day-of-week,
+// NOT the `date` column in sessions.xlsx (every date there disagrees with its
+// stated day — the dates are stale placeholders).
+model Session {
+  id         Int       @id @default(autoincrement())
+  school     School    @relation(fields: [schoolId], references: [id])
+  schoolId   Int
+  dayOfWeek  DayOfWeek
+  // The recurring schedule key is dayOfWeek. exampleDate is the single sample
+  // occurrence from sessions.xlsx, kept only to link the provided exclusion /
+  // absence records (which join on that date, not the inconsistent day label).
+  exampleDate DateTime? @db.Date
+  caterer    Caterer   @relation(fields: [catererId], references: [id])
+  catererId  Int
+  startTime  String // preserved as labelled string e.g. "4:00pm"
+  endTime    String
+  dinnerTime String // meals must arrive 5–10 min before this
+  yearLevels String // advertised levels e.g. "12, 11, 10, 9"
+  building   String?
+  room       String?
+
+  // The "usual" on-site manager for this session; overridable per occurrence.
+  defaultManager   Manager? @relation(fields: [defaultManagerId], references: [id])
+  defaultManagerId Int?
+
+  students   Student[]
+  orders     Order[]
+  exclusions Exclusion[]
+  absences   Absence[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([schoolId, dayOfWeek])
+}
+
+// On-site managers are operational contacts, not login users.
+model Manager {
+  id       Int       @id @default(autoincrement())
+  name     String
+  mobile   String
+  sessions Session[]
+  orders   Order[]
+
+  @@unique([name, mobile])
+}
+
+// ---------------------------------------------------------------------------
+// Students + normalised dietary requirements
+// ---------------------------------------------------------------------------
+
+model Student {
+  id           Int     @id @default(autoincrement())
+  name         String
+  yearLevel    Int
+  subjects     String?
+  studentEmail String?
+  parentName   String?
+  parentEmail  String?
+  parentMobile String?
+
+  // Raw dietary text kept for traceability; normalised into DietaryTag links.
+  rawDietary String?
+  // Convenience flag: opt-out overrides every other dietary value — these
+  // students are never ordered a meal (and are excluded from paid quantity).
+  optedOut Boolean @default(false)
+
+  session   Session @relation(fields: [sessionId], references: [id])
+  sessionId Int
+
+  dietaryTags StudentDietaryTag[]
+  absences    Absence[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Canonical dietary requirements (normalised from messy free text).
+model DietaryTag {
+  id          Int     @id @default(autoincrement())
+  code        String  @unique // e.g. HALAL, NO_BEEF, NUT_FREE, OPT_OUT
+  label       String
+  description String?
+  // If true, satisfying this tag removes whole protein/allergen classes.
+  students StudentDietaryTag[]
+}
+
+model StudentDietaryTag {
+  student   Student    @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  studentId Int
+  tag       DietaryTag @relation(fields: [tagId], references: [id], onDelete: Cascade)
+  tagId     Int
+
+  @@id([studentId, tagId])
+}
+
+// ---------------------------------------------------------------------------
+// Caterers, capability, contacts, menus
+// ---------------------------------------------------------------------------
+
+model Caterer {
+  id     Int    @id @default(autoincrement())
+  name   String @unique
+  region String
+
+  // Pricing — normalised so true cost is comparable across caterers.
+  pricePerMeal  Decimal       @db.Decimal(10, 2)
+  gstInclusive  Boolean       @default(false) // true => price already includes GST
+  deliveryModel DeliveryModel @default(NONE)
+  deliveryFee   Decimal       @default(0) @db.Decimal(10, 2)
+
+  menuItems      MenuItem[]
+  contacts       CatererContact[]
+  catererSchools CatererSchool[]
+  moqs           CatererMoq[]
+  sessions       Session[]
+  orders         Order[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+// Minimum order quantity is per caterer, per WEEK, across ALL their schools,
+// and scales with the number of distinct menu items chosen.
+model CatererMoq {
+  id          Int     @id @default(autoincrement())
+  caterer     Caterer @relation(fields: [catererId], references: [id], onDelete: Cascade)
+  catererId   Int
+  itemCount   Int // number of distinct menu items ordered (4, 5, 6...)
+  minQuantity Int // minimum total meals required that week
+
+  @@unique([catererId, itemCount])
+}
+
+// "Serves" vs "Able to serve" — the lever for switching caterers when quality
+// declines. isCurrent=true is the present assignment; the rest are capability.
+model CatererSchool {
+  id        Int     @id @default(autoincrement())
+  caterer   Caterer @relation(fields: [catererId], references: [id], onDelete: Cascade)
+  catererId Int
+  school    School  @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+  schoolId  Int
+  isCurrent Boolean @default(false)
+
+  @@unique([catererId, schoolId])
+}
+
+model CatererContact {
+  id        Int         @id @default(autoincrement())
+  caterer   Caterer     @relation(fields: [catererId], references: [id], onDelete: Cascade)
+  catererId Int
+  name      String
+  email     String
+  role      ContactRole
+  isPrimary Boolean     @default(false) // primary order recipient
+  wantsCc   Boolean     @default(false) // chefs: only CC when true
+
+  createdAt DateTime @default(now())
+}
+
+// Each menu item carries explicit dietary attributes so the matcher can answer
+// any student requirement. Tags (GF/DF/NF/VO) come straight from the menu;
+// protein/allergen contents are curated from item names. "Halal" is derived as
+// NOT containsPork (per the menu rule: all non-pork meals are halal).
+model MenuItem {
+  id        Int     @id @default(autoincrement())
+  caterer   Caterer @relation(fields: [catererId], references: [id], onDelete: Cascade)
+  catererId Int
+  name      String
+
+  // From menu dietary tags:
+  glutenFree     Boolean @default(false)
+  dairyFree      Boolean @default(false)
+  nutFree        Boolean @default(false)
+  vegetarianOpt  Boolean @default(false) // VO: a vegetarian version can be made
+  isVegetarian   Boolean @default(false) // the dish itself is vegetarian as-is
+
+  // Curated contents (drive No Beef / No Pork / No Red Meat / No Fish /
+  // No Shellfish / Halal). "Halal" = NOT containsPork per the menu rule.
+  containsPork      Boolean @default(false)
+  containsBeef      Boolean @default(false)
+  containsLamb      Boolean @default(false)
+  containsFish      Boolean @default(false)
+  containsShellfish Boolean @default(false)
+
+  orderLines OrderLine[]
+  feedback   MealFeedback[]
+
+  @@unique([catererId, name])
+}
+
+// ---------------------------------------------------------------------------
+// Orders (order -> delivery) + lines
+// ---------------------------------------------------------------------------
+
+model Order {
+  id        Int         @id @default(autoincrement())
+  session   Session     @relation(fields: [sessionId], references: [id])
+  sessionId Int
+  caterer   Caterer     @relation(fields: [catererId], references: [id])
+  catererId Int
+  weekOf    DateTime    @db.Date // Monday of the target delivery week
+  status    OrderStatus @default(DRAFT)
+
+  // On-site manager for this specific occurrence (defaults from the session).
+  manager   Manager? @relation(fields: [managerId], references: [id])
+  managerId Int?
+
+  totalMeals      Int      @default(0)
+  subtotal        Decimal  @default(0) @db.Decimal(10, 2)
+  gst             Decimal  @default(0) @db.Decimal(10, 2)
+  deliveryFee     Decimal  @default(0) @db.Decimal(10, 2)
+  total           Decimal  @default(0) @db.Decimal(10, 2)
+  deliveredOnTime Boolean?
+  notes           String?
+
+  lines    OrderLine[]
+  feedback MealFeedback[]
+
+  createdAt   DateTime  @default(now())
+  sentAt      DateTime?
+  confirmedAt DateTime?
+  deliveredAt DateTime?
+  updatedAt   DateTime  @updatedAt
+
+  @@unique([sessionId, weekOf])
+}
+
+model OrderLine {
+  id         Int      @id @default(autoincrement())
+  order      Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderId    Int
+  menuItem   MenuItem @relation(fields: [menuItemId], references: [id])
+  menuItemId Int
+  quantity   Int
+  unitPrice  Decimal  @db.Decimal(10, 2)
+
+  @@unique([orderId, menuItemId])
+}
+
+// ---------------------------------------------------------------------------
+// Exclusions + absences
+// ---------------------------------------------------------------------------
+
+// Session cancellations: full (allYearLevels) or partial by year level.
+model Exclusion {
+  id              Int      @id @default(autoincrement())
+  session         Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  sessionId       Int
+  date            DateTime @db.Date
+  allYearLevels   Boolean  @default(true)
+  yearLevels      String? // when partial: the cancelled levels e.g. "12, 10"
+  reason          String?
+
+  createdAt DateTime @default(now())
+}
+
+// Historical, per-occurrence absences. Kept for analysis (e.g. churn signal);
+// NOT used to reduce orders — enrolment is per-term and absences aren't known
+// in advance. rawName preserved; studentId null when no roster match is found.
+model Absence {
+  id        Int      @id @default(autoincrement())
+  session   Session  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  sessionId Int
+  date      DateTime @db.Date
+  rawName   String
+  student   Student? @relation(fields: [studentId], references: [id])
+  studentId Int?
+
+  createdAt DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Feedback / caterer quality (the "goal beyond ordering")
+// ---------------------------------------------------------------------------
+
+model MealFeedback {
+  id         Int            @id @default(autoincrement())
+  order      Order?         @relation(fields: [orderId], references: [id], onDelete: SetNull)
+  orderId    Int?
+  menuItem   MenuItem?      @relation(fields: [menuItemId], references: [id])
+  menuItemId Int?
+  rating     Int // 1..5
+  comment    String?
+  source     FeedbackSource @default(MANAGER)
+
+  createdAt DateTime @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Users, roles, permissions (page + API access control)
+// ---------------------------------------------------------------------------
+
+model User {
+  id           Int      @id @default(autoincrement())
+  email        String   @unique
+  name         String
+  passwordHash String
+  isActive     Boolean  @default(true)
+  role         Role?    @relation(fields: [roleId], references: [id])
+  roleId       Int?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Role {
+  id          Int              @id @default(autoincrement())
+  name        String           @unique
+  description String?
+  users       User[]
+  permissions RolePermission[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Permission {
+  id          Int              @id @default(autoincrement())
+  key         String           @unique // e.g. "page:orders" or "api:orders:write"
+  label       String
+  type        PermissionType
+  roles       RolePermission[]
+}
+
+model RolePermission {
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  roleId       Int
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  permissionId Int
+
+  @@id([roleId, permissionId])
+}

@@ -1,0 +1,24 @@
+# Dependencies
+node_modules
+
+# Nuxt
+.nuxt
+.output
+.data
+dist
+
+# Prisma generated client
+server/generated
+
+# Env / logs / scratch
+.env
+*.log
+shot*.png
+shot.mjs
+npm-debug.log*
+
+# OS / editor
+.DS_Store
+.idea
+.vscode/*
+!.vscode/extensions.json
